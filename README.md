@@ -38,7 +38,7 @@ We inspected 46 public Hub candidates to audit the top 10 `root_safetensors` PEF
 - **Real packaging hazards:** Found 17 mis-tagged GGUF repos, 2 hardcoded local `/dev/shm/...` base paths, 1 repo with 9 hidden non-LoRA tensors, and 3 distinct tokenizers/chat templates in one model family.
 
 ### 2. Controlled 3-Skill Separation (`Qwen/Qwen3-4B`, NVIDIA T4 CUDA)
-We trained 3 specialist `r=16` LoRAs (`kql_pipe`, `pii_vault`, `ops_route`) on frozen `Qwen/Qwen3-4B`. Pre-flight `cart audit` predicted **47x to 51x** random `B`-space crowding across all 3 pairs before running inference.
+We trained 3 specialist `r=16` LoRAs (`kql_pipe`, `pii_vault`, `ops_route`) on frozen `Qwen/Qwen3-4B`. Pre-flight `cart audit` measured **47x to 51x** peak random `B`-space crowding across all 3 pairs. It warned of merge interference before GPU inference ran.
 
 | Arm | Overall Skill | `kql_pipe` | `ops_route` | `pii_vault` | Anchor | Safety | Max Format Drop |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
