@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from cart.cli import main
-from cart.eval.backends import MockBackend, VllmCudaBackend
+from cart.eval.backends import MacOSMlxBackend, MockBackend, VllmCudaBackend
 from cart.eval.harness import DeltaEvalConfig, run_delta_ci
+from cart.eval.mlx_adapter import convert_peft_to_mlx_adapter, is_mlx_adapter_dir
 from cart.eval.rubric import FormatVariant, ProbeItem, load_suite, score_output
+from cart.safetensors_io import HAS_NUMPY, np, read_tensors, write_safetensors
 from tests.fixtures import make_synthetic_lora
 
 
@@ -539,6 +541,126 @@ class TestCartEval(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 load_suite(bad_cat)
+
+    def test_peft_to_mlx_adapter_conversion_exact_math_and_patterns(self) -> None:
+        if not HAS_NUMPY:
+            self.skipTest("NumPy required for PEFT-to-MLX conversion test")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a_q = [[1.0, -0.5, 0.25, 0.0], [0.0, 0.5, -1.0, 2.0]]  # (r=2, d_in=4)
+            b_q = [[0.2, -0.3], [0.4, 0.1], [-0.5, 0.6]]  # (d_out=3, r=2)
+            peft_dir = make_synthetic_lora(
+                tmp_path / "peft_uniform",
+                rank=2,
+                lora_alpha=8.0,
+                tensors={
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": a_q,
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": b_q,
+                },
+            )
+            self.assertFalse(is_mlx_adapter_dir(peft_dir))
+
+            mlx_dir = convert_peft_to_mlx_adapter(
+                peft_dir, tmp_path / "mlx_uniform", num_model_layers=28
+            )
+            self.assertTrue(is_mlx_adapter_dir(mlx_dir))
+
+            cfg = json.loads((mlx_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["fine_tune_type"], "lora")
+            self.assertEqual(cfg["num_layers"], 28)
+            self.assertEqual(cfg["lora_parameters"]["rank"], 2)
+            self.assertAlmostEqual(cfg["lora_parameters"]["scale"], 4.0)
+            self.assertEqual(cfg["lora_parameters"]["keys"], ["self_attn.q_proj"])
+
+            _, mlx_t = read_tensors(mlx_dir / "adapters.safetensors")
+            la = mlx_t["model.layers.0.self_attn.q_proj.lora_a"]
+            lb = mlx_t["model.layers.0.self_attn.q_proj.lora_b"]
+            self.assertEqual(la.shape, (4, 2))
+            self.assertEqual(lb.shape, (2, 3))
+
+            # Exact equivalence: (scale * lora_b.T) @ lora_a.T == (alpha / r) * B @ A
+            delta_mlx = (cfg["lora_parameters"]["scale"] * lb.T) @ la.T
+            delta_peft = 4.0 * (np.asarray(b_q, dtype=np.float32) @ np.asarray(a_q, dtype=np.float32))
+            self.assertLess(float(np.max(np.abs(delta_mlx - delta_peft))), 1e-6)
+
+            # Heterogeneous rank_pattern + alpha_pattern folds scales and zero-pads to max rank
+            peft_het = make_synthetic_lora(
+                tmp_path / "peft_het",
+                rank=2,
+                lora_alpha=4.0,
+                extra_config={"alpha_pattern": {"v_proj": 6}},
+                tensors={
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": a_q,
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": b_q,
+                    "base_model.model.model.layers.3.self_attn.v_proj.lora_A.weight": [
+                        [0.5, 0.25, -0.5, 1.0]
+                    ],  # r=1
+                    "base_model.model.model.layers.3.self_attn.v_proj.lora_B.weight": [
+                        [1.0],
+                        [-2.0],
+                        [0.5],
+                    ],  # r=1
+                },
+            )
+            mlx_het = convert_peft_to_mlx_adapter(peft_het, tmp_path / "mlx_het")
+            cfg_het = json.loads((mlx_het / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_het["num_layers"], 4)
+            self.assertEqual(cfg_het["lora_parameters"]["rank"], 2)
+            self.assertAlmostEqual(cfg_het["lora_parameters"]["scale"], 1.0)
+            self.assertEqual(
+                cfg_het["lora_parameters"]["keys"],
+                ["self_attn.q_proj", "self_attn.v_proj"],
+            )
+            _, het_t = read_tensors(mlx_het / "adapters.safetensors")
+            va = het_t["model.layers.3.self_attn.v_proj.lora_a"]
+            vb = het_t["model.layers.3.self_attn.v_proj.lora_b"]
+            self.assertEqual(va.shape, (4, 2))
+            self.assertEqual(vb.shape, (2, 3))
+            v_delta_mlx = vb.T @ va.T
+            v_delta_peft = 6.0 * (
+                np.asarray([[1.0], [-2.0], [0.5]], dtype=np.float32)
+                @ np.asarray([[0.5, 0.25, -0.5, 1.0]], dtype=np.float32)
+            )
+            self.assertLess(float(np.max(np.abs(v_delta_mlx - v_delta_peft))), 1e-6)
+
+    def test_macos_mlx_backend_formats_chat_template_and_detects_adapter_type(self) -> None:
+        backend = MacOSMlxBackend()
+
+        class _FakeTok:
+            has_chat_template = True
+
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, str]],
+                tokenize: bool = False,
+                add_generation_prompt: bool = True,
+                enable_thinking: bool = True,
+            ) -> str:
+                return f"tpl:{len(messages)}:think={enable_thinking}:{messages[-1]['content']}"
+
+        backend._tokenizer = _FakeTok()
+        rendered = backend._format_prompt("hello", "sys")
+        self.assertEqual(rendered, "tpl:2:think=False:hello")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            native_mlx = Path(tmp) / "native_mlx"
+            native_mlx.mkdir()
+            (native_mlx / "adapter_config.json").write_text(
+                json.dumps(
+                    {
+                        "fine_tune_type": "lora",
+                        "num_layers": 2,
+                        "lora_parameters": {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            write_safetensors(
+                native_mlx / "adapters.safetensors",
+                {"model.layers.0.self_attn.q_proj.lora_a": [[1.0, 0.0], [0.0, 1.0]]},
+                dtype="F32",
+            )
+            self.assertTrue(is_mlx_adapter_dir(native_mlx))
 
 
 if __name__ == "__main__":

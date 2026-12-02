@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import gc
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from cart.eval.mlx_adapter import convert_peft_to_mlx_adapter, is_mlx_adapter_dir
 
 BackendName = Literal["macos-mps", "macos-mlx", "cpu", "cuda", "mock", "vllm-cuda"]
 SUPPORTED_BACKENDS: tuple[BackendName, ...] = (
@@ -260,10 +263,75 @@ class MacOSTorchPeftBackend:
 
 
 class MacOSMlxBackend:
-    """Native Apple Silicon MLX backend (`mlx-lm`) for fast local macOS evaluation."""
+    """Native Apple Silicon MLX backend (`mlx-lm`) for fast local macOS evaluation.
+
+    Loads the frozen base model once, mounts either native MLX adapters or
+    standard Hugging Face PEFT LoRAs (converted on-the-fly with NumPy), and
+    strips LoRA wrappers cleanly between eval arms.
+    """
 
     def __init__(self) -> None:
         self.name = "macos-mlx"
+        self._loaded_base_id: str | None = None
+        self._base_model: Any = None
+        self._tokenizer: Any = None
+
+    def _ensure_base_loaded(self, base_model: str) -> None:
+        if self._loaded_base_id == base_model and self._base_model is not None:
+            return
+        try:
+            from mlx_lm import load as mlx_load  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Backend 'macos-mlx' requires mlx-lm. Install with: uv pip install -e '.[mlx]'"
+            ) from exc
+
+        self.close()
+        model, tokenizer = mlx_load(base_model)
+        model.eval()
+        self._base_model = model
+        self._tokenizer = tokenizer
+        self._loaded_base_id = base_model
+
+    def _format_prompt(self, prompt: str, system_prompt: str | None) -> str:
+        tok = self._tokenizer
+        has_tpl = bool(
+            getattr(tok, "has_chat_template", None) or getattr(tok, "chat_template", None)
+        )
+        if has_tpl:
+            messages: list[dict[str, str]] = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
+            try:
+                return str(
+                    tok.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                )
+            except TypeError:
+                return str(
+                    tok.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+        if system_prompt:
+            return f"{system_prompt}\n\n{prompt}"
+        return prompt
+
+    def _num_model_layers(self) -> int | None:
+        layers = getattr(self._base_model, "layers", None)
+        if layers is None and hasattr(self._base_model, "model"):
+            layers = getattr(self._base_model.model, "layers", None)
+        try:
+            return len(layers) if layers is not None else None
+        except TypeError:
+            return None
 
     def generate(
         self,
@@ -277,11 +345,16 @@ class MacOSMlxBackend:
         try:
             import mlx.core as mx  # type: ignore[import-not-found]
             from mlx_lm import generate as mlx_generate  # type: ignore[import-not-found]
-            from mlx_lm import load as mlx_load  # type: ignore[import-not-found]
+            from mlx_lm.tuner.utils import (  # type: ignore[import-not-found]
+                load_adapters,
+                remove_lora_layers,
+            )
         except ImportError as exc:
             raise RuntimeError(
-                "Backend 'macos-mlx' requires mlx-lm. Install with: uv pip install mlx-lm"
+                "Backend 'macos-mlx' requires mlx-lm. Install with: uv pip install -e '.[mlx]'"
             ) from exc
+
+        self._ensure_base_loaded(base_model)
 
         sampler = None
         try:
@@ -291,36 +364,34 @@ class MacOSMlxBackend:
         except ImportError:
             sampler = None
 
-        adapter_str = str(adapter_path) if adapter_path is not None else None
-        model, tokenizer = mlx_load(base_model, adapter_path=adapter_str)
+        adapter_mounted = False
         outputs: list[str] = []
         try:
-            for prompt in prompts:
-                if getattr(tokenizer, "chat_template", None):
-                    messages: list[dict[str, str]] = []
-                    if system_prompt:
-                        messages.append({"role": "system", "content": system_prompt})
-                    messages.append({"role": "user", "content": prompt})
-                    try:
-                        rendered = tokenizer.apply_chat_template(
-                            messages,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                            enable_thinking=False,
-                        )
-                    except TypeError:
-                        rendered = tokenizer.apply_chat_template(
-                            messages,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                        )
+            if adapter_path is not None:
+                resolved_adapter = Path(adapter_path)
+                adapter_mounted = True
+                if is_mlx_adapter_dir(resolved_adapter):
+                    load_adapters(self._base_model, str(resolved_adapter))
+                    mx.eval(self._base_model.parameters())
+                    self._base_model.eval()
                 else:
-                    rendered = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+                    with tempfile.TemporaryDirectory(prefix="cart_mlx_adapter_") as tmp_dir:
+                        mlx_dir = convert_peft_to_mlx_adapter(
+                            resolved_adapter,
+                            Path(tmp_dir),
+                            num_model_layers=self._num_model_layers(),
+                        )
+                        load_adapters(self._base_model, str(mlx_dir))
+                        mx.eval(self._base_model.parameters())
+                        self._base_model.eval()
+
+            for prompt in prompts:
+                rendered = self._format_prompt(prompt, system_prompt)
                 if sampler is not None:
                     try:
                         out = mlx_generate(
-                            model,
-                            tokenizer,
+                            self._base_model,
+                            self._tokenizer,
                             prompt=rendered,
                             max_tokens=max_new_tokens,
                             sampler=sampler,
@@ -328,8 +399,8 @@ class MacOSMlxBackend:
                         )
                     except TypeError:
                         out = mlx_generate(
-                            model,
-                            tokenizer,
+                            self._base_model,
+                            self._tokenizer,
                             prompt=rendered,
                             max_tokens=max_new_tokens,
                             temp=0.0,
@@ -337,8 +408,8 @@ class MacOSMlxBackend:
                         )
                 else:
                     out = mlx_generate(
-                        model,
-                        tokenizer,
+                        self._base_model,
+                        self._tokenizer,
                         prompt=rendered,
                         max_tokens=max_new_tokens,
                         temp=0.0,
@@ -346,14 +417,25 @@ class MacOSMlxBackend:
                     )
                 outputs.append(str(out).strip())
         finally:
-            del model, tokenizer
-            gc.collect()
-            if hasattr(mx, "clear_cache"):
-                mx.clear_cache()
+            if adapter_mounted:
+                remove_lora_layers(self._base_model)
+                gc.collect()
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
         return outputs
 
     def close(self) -> None:
+        self._base_model = None
+        self._tokenizer = None
+        self._loaded_base_id = None
         gc.collect()
+        try:
+            import mlx.core as mx  # type: ignore[import-not-found]
+
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        except ImportError:
+            pass
 
 
 class VllmCudaBackend:
